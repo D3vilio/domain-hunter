@@ -1,0 +1,16 @@
+# Secrets & local env (never commit!)
+.env
+.env.*
+!.env.example
+
+# Compiled binaries & scan outputs
+/domain-hunter
+/bin/
+*.txt
+*.csv
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

@@ -1,0 +1,34 @@
+{
+  "name": "Domain Hunter Bot",
+  "description": "High-speed 2-stage domain availability scanner (multi-resolver UDP DNS + authoritative RDAP) and Telegram bot with zero external dependencies.",
+  "repository": "https://github.com/D3vilio/domain-hunter",
+  "keywords": [
+    "go",
+    "golang",
+    "telegram-bot",
+    "domain-checker",
+    "dns",
+    "rdap",
+    "heroku"
+  ],
+  "buildpacks": [
+    {
+      "url": "heroku/go"
+    }
+  ],
+  "formation": {
+    "worker": {
+      "quantity": 1
+    }
+  },
+  "env": {
+    "TELEGRAM_BOT_TOKEN": {
+      "description": "Your Telegram Bot Token from @BotFather (stored privately in Heroku Config Vars)",
+      "required": true
+    },
+    "ALLOWED_CHAT_IDS": {
+      "description": "Optional comma-separated Telegram owner chat IDs to restrict bot access (e.g. 123456789,987654321)",
+      "required": false
+    }
+  }
+}
