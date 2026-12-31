@@ -18,6 +18,7 @@ A high-speed, zero-dependency Go **domain availability scanner** and **Telegram 
   - **Stage 2 (Authoritative RDAP):** Per-registry rate-limited HTTP/2 verification against official RDAP servers (Verisign, Identity Digital, PIR, Radix, etc.) with automatic 429 circuit breaking and DNS fallback.
 - **Interactive Telegram Bot Modes**
   - `/check24` — Persistent mode checking any word across **24 curated TLDs** (`.com`, `.net`, `.org`, `.pro`, `.asia`, `.bet`, `.blue`, `.casa`, `.club`, `.fyi`, `.gratis`, `.gripe`, `.irish`, `.kim`, `.lighting`, `.llc`, `.one`, `.pet`, `.pink`, `.red`, `.rip`, `.sarl`, `.uno`, `.vip`).
+  - `/custom` — Persistent mode where you define your own custom TLD list (e.g. `/custom .com, .xyz, .ai, .dev`) and check entered words strictly across those extensions.
   - `/checkall` — Persistent mode checking explicit full domains across **any TLD** via IANA RDAP bootstrap (`hello.cool`, `nova.ai`, `brand.dev`, etc.).
   - `/back` — Exit the active mode or stop a running scan.
 - **Exhaustive & Brandable Length Scans**
@@ -82,6 +83,7 @@ Your secrets (`TELEGRAM_BOT_TOKEN` and `ALLOWED_CHAT_IDS`) are **never stored in
 | Command | Description |
 | --- | --- |
 | `/check24` | Enter 24-TLD mode — type any word (e.g. `hello`) to check all 24 saved TLDs |
+| `/custom .com, .xyz` | Set your own custom TLDs (`add`, `remove`, `clear`) & check words only in those TLDs |
 | `/checkall` | Enter Any-TLD mode — type full domains with any extension (e.g. `hello.cool`) |
 | `/back` | Exit active mode and cancel any running scan |
 | `/scan 1` | Exhaustive 1-char (`0-9`, `a-z`) scan across all 24 TLDs (864 domains) |

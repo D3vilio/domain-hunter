@@ -27,6 +27,7 @@ const (
 	directRDAPBatchLimit = 75      // <= 75 domains: direct parallel RDAP; > 75: 2-stage DNS -> RDAP
 	maxExhaustiveScan    = 35000   // Covers /scan 1 (864), /scan 2 (31,104), /scan 1-2 (31,968)
 	maxTelegramChars     = 3850    // Safely below Telegram's 4096-character limit
+	maxCustomTLDs        = 50      // Max custom TLDs per chat
 )
 
 type chatMode uint8
@@ -35,6 +36,7 @@ const (
 	modeNone chatMode = iota
 	modeCheck24
 	modeCheckAll
+	modeCustom
 )
 
 func (m chatMode) label() string {
@@ -43,6 +45,8 @@ func (m chatMode) label() string {
 		return "24-TLD Mode"
 	case modeCheckAll:
 		return "Any-TLD Mode"
+	case modeCustom:
+		return "Custom Mode"
 	default:
 		return "Idle"
 	}
@@ -64,9 +68,10 @@ type Bot struct {
 	baseURL     string
 	fileBaseURL string
 
-	mu     sync.Mutex
-	active map[int64]context.CancelFunc // Active long-running scan per chat
-	modes  map[int64]chatMode           // Active interactive mode per chat
+	mu         sync.Mutex
+	active     map[int64]context.CancelFunc // Active long-running scan per chat
+	modes      map[int64]chatMode           // Active interactive mode per chat
+	customTLDs map[int64][]string           // Saved custom TLD list per chat
 }
 
 // NewBot constructs a Telegram bot backed by the fast scanning engine.
@@ -85,6 +90,7 @@ func NewBot(cfg BotConfig, engine *scanner.Engine) *Bot {
 		fileBaseURL: "https://api.telegram.org/file/bot" + cfg.Token,
 		active:      make(map[int64]context.CancelFunc),
 		modes:       make(map[int64]chatMode),
+		customTLDs:  make(map[int64][]string),
 	}
 }
 
@@ -170,6 +176,30 @@ func (b *Bot) setMode(chatID int64, m chatMode) {
 	}
 }
 
+func (b *Bot) getCustomTLDs(chatID int64) []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	src := b.customTLDs[chatID]
+	if len(src) == 0 {
+		return nil
+	}
+	cp := make([]string, len(src))
+	copy(cp, src)
+	return cp
+}
+
+func (b *Bot) setCustomTLDs(chatID int64, tlds []string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(tlds) == 0 {
+		delete(b.customTLDs, chatID)
+		return
+	}
+	cp := make([]string, len(tlds))
+	copy(cp, tlds)
+	b.customTLDs[chatID] = cp
+}
+
 func (b *Bot) handleMessage(rootCtx context.Context, msg *tgMessage) {
 	chatID := msg.Chat.ID
 	if len(b.cfg.AllowedChatIDs) > 0 && !b.cfg.AllowedChatIDs[chatID] {
@@ -198,10 +228,13 @@ func (b *Bot) handleMessage(rootCtx context.Context, msg *tgMessage) {
 			b.handleCheck24Items(rootCtx, chatID, fields)
 		case modeCheckAll:
 			b.handleCheckAllItems(rootCtx, chatID, fields)
+		case modeCustom:
+			b.handleCustomItems(rootCtx, chatID, fields)
 		default:
 			_, _ = b.sendMessage(rootCtx, chatID,
 				"ℹ️ <b>No mode active</b>\n\n"+
 					"• /check24 — Check words across 24 TLDs\n"+
+					"• /custom — Check words across your own TLDs\n"+
 					"• /checkall — Check full domains (e.g. <code>hello.cool</code>)\n"+
 					"• /scan — Mass scan (<code>/scan 1</code>, <code>/scan 2</code>, <code>/scan 4-5</code>)\n"+
 					"• Or upload a <code>.txt</code> file directly.")
@@ -241,6 +274,9 @@ func (b *Bot) handleMessage(rootCtx context.Context, msg *tgMessage) {
 					"Send /back to exit.")
 		}
 
+	case "/custom":
+		b.handleCustomCommand(rootCtx, chatID, args)
+
 	case "/back":
 		prev := b.getMode(chatID)
 		b.setMode(chatID, modeNone)
@@ -249,7 +285,7 @@ func (b *Bot) handleMessage(rootCtx context.Context, msg *tgMessage) {
 		case prev != modeNone && stopped:
 			_, _ = b.sendMessage(rootCtx, chatID, fmt.Sprintf("↩️ Exited <b>%s</b> &amp; stopped scan.", html.EscapeString(prev.label())))
 		case prev != modeNone:
-			_, _ = b.sendMessage(rootCtx, chatID, fmt.Sprintf("↩️ Exited <b>%s</b>.\nUse /check24, /checkall, or /scan.", html.EscapeString(prev.label())))
+			_, _ = b.sendMessage(rootCtx, chatID, fmt.Sprintf("↩️ Exited <b>%s</b>.\nUse /check24, /custom, /checkall, or /scan.", html.EscapeString(prev.label())))
 		case stopped:
 			_, _ = b.sendMessage(rootCtx, chatID, "⏹ Scan stopped.")
 		default:
@@ -268,12 +304,15 @@ func (b *Bot) handleMessage(rootCtx context.Context, msg *tgMessage) {
 
 	case "/check":
 		if len(args) == 0 {
-			_, _ = b.sendMessage(rootCtx, chatID, "Send <code>/check hello</code> or switch to /check24 or /checkall.")
+			_, _ = b.sendMessage(rootCtx, chatID, "Send <code>/check hello</code> or switch to /check24, /custom, or /checkall.")
 			return
 		}
-		if b.getMode(chatID) == modeCheckAll {
+		switch b.getMode(chatID) {
+		case modeCheckAll:
 			b.handleCheckAllItems(rootCtx, chatID, args)
-		} else {
+		case modeCustom:
+			b.handleCustomItems(rootCtx, chatID, args)
+		default:
 			b.handleCheck24Items(rootCtx, chatID, args)
 		}
 
@@ -310,6 +349,7 @@ func helpText(current chatMode) string {
 		"",
 		"🔍 <b>Check Modes</b>",
 		"/check24 — Type words to check 24 TLDs",
+		"/custom — Set your own TLDs (e.g. <code>/custom .com, .xyz</code>)",
 		"/checkall — Type full domains (any TLD)",
 		"/back — Exit mode or stop scan",
 		"",
@@ -430,7 +470,7 @@ func (b *Bot) handleCheck24Items(ctx context.Context, chatID int64, rawArgs []st
 			_ = b.editOrSend(ctx, chatID, statusID, fmt.Sprintf("⚠️ Error: %s", html.EscapeString(err.Error())))
 			return
 		}
-		report, availCount, txtBytes := formatSingleWordReport(word, results, elapsed)
+		report, availCount, txtBytes := formatSingleWordReport(word, "24 TLDs", results, elapsed)
 		_ = b.editOrSend(ctx, chatID, statusID, report)
 		if availCount > txtResponseThreshold {
 			fname := makeCleanFilename("check24_"+word, time.Now())
@@ -499,6 +539,286 @@ func (b *Bot) handleCheckAllItems(ctx context.Context, chatID int64, rawArgs []s
 	b.runBatchCheck(ctx, chatID, fmt.Sprintf("checkall · %d domains", len(validDomains)), "checkall", validDomains, false, len(bareWords))
 }
 
+// parseCustomTLDs parses user-entered TLDs like ".com, .xyz, ai, .co" into clean lowercase TLD labels.
+func parseCustomTLDs(rawArgs []string) (valid []string, invalid []string) {
+	seen := make(map[string]struct{})
+	for _, raw := range rawArgs {
+		for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == ';' || r == '\n' || r == '\r' || r == '\t' || r == ' '
+		}) {
+			p := strings.ToLower(strings.TrimSpace(part))
+			p = strings.TrimPrefix(p, ".")
+			p = strings.TrimSuffix(p, ".")
+			if p == "" {
+				continue
+			}
+			// Reject multi-dot strings or invalid DNS labels (must be a clean TLD >= 2 chars).
+			if strings.Contains(p, ".") || len(p) < 2 || !rdap.IsValidLabel(p) {
+				invalid = append(invalid, part)
+				continue
+			}
+			if _, ok := seen[p]; ok {
+				continue
+			}
+			seen[p] = struct{}{}
+			valid = append(valid, p)
+			if len(valid) >= maxCustomTLDs {
+				return valid, invalid
+			}
+		}
+	}
+	return valid, invalid
+}
+
+func formatCustomTLDsGrid(tlds []string) string {
+	var lines []string
+	for i := 0; i < len(tlds); i += 4 {
+		end := i + 4
+		if end > len(tlds) {
+			end = len(tlds)
+		}
+		row := make([]string, 0, end-i)
+		for _, t := range tlds[i:end] {
+			row = append(row, "<code>."+html.EscapeString(t)+"</code>")
+		}
+		lines = append(lines, strings.Join(row, "  "))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// handleCustomCommand manages /custom mode and custom TLD lists:
+//   - /custom                   -> activate Custom Mode (shows saved list or asks for TLDs)
+//   - /custom .com, .xyz, .ai   -> set custom TLDs & activate Custom Mode
+//   - /custom add .io, .dev     -> append TLDs & activate Custom Mode
+//   - /custom remove .xyz       -> remove TLDs from custom list
+//   - /custom clear             -> clear saved custom TLDs
+//   - /custom list              -> show saved custom TLDs
+func (b *Bot) handleCustomCommand(ctx context.Context, chatID int64, args []string) {
+	b.setMode(chatID, modeCustom)
+
+	if len(args) == 0 || strings.EqualFold(args[0], "list") {
+		saved := b.getCustomTLDs(chatID)
+		if len(saved) == 0 {
+			_, _ = b.sendMessage(ctx, chatID,
+				"🟢 <b>Custom Mode Active</b>\n\n"+
+					"No custom TLDs saved yet. Send your extensions now:\n"+
+					"<code>.com, .xyz, .ai, .dev</code>\n\n"+
+					"Send /back anytime to exit.")
+			return
+		}
+		_, _ = b.sendMessage(ctx, chatID, fmt.Sprintf(
+			"🟢 <b>Custom Mode Active (%d TLDs)</b>\n\n%s\n\n"+
+				"Send any word (like <code>hello</code>) or a <code>.txt</code> file.\n"+
+				"Manage: <code>/custom add .io</code> · <code>/custom remove .xyz</code> · <code>/custom clear</code> · /back",
+			len(saved), formatCustomTLDsGrid(saved),
+		))
+		return
+	}
+
+	sub := strings.ToLower(args[0])
+	switch sub {
+	case "clear", "reset":
+		b.setCustomTLDs(chatID, nil)
+		_, _ = b.sendMessage(ctx, chatID,
+			"🧹 Cleared your custom TLDs.\nSend new ones like <code>.com, .xyz, .ai</code> or /back to exit.")
+		return
+
+	case "add":
+		added, invalid := parseCustomTLDs(args[1:])
+		if len(added) == 0 {
+			_, _ = b.sendMessage(ctx, chatID, "Usage: <code>/custom add .io, .ai, .dev</code>")
+			return
+		}
+		merged := b.getCustomTLDs(chatID)
+		seen := make(map[string]struct{}, len(merged))
+		for _, t := range merged {
+			seen[t] = struct{}{}
+		}
+		for _, t := range added {
+			if _, ok := seen[t]; !ok && len(merged) < maxCustomTLDs {
+				seen[t] = struct{}{}
+				merged = append(merged, t)
+			}
+		}
+		b.setCustomTLDs(chatID, merged)
+		msg := fmt.Sprintf("🟢 <b>Custom TLDs Updated (%d)</b>\n\n%s\n\nSend any word to check these TLDs.",
+			len(merged), formatCustomTLDsGrid(merged))
+		if len(invalid) > 0 {
+			msg += fmt.Sprintf("\n\n<i>Ignored invalid: %s</i>", html.EscapeString(strings.Join(invalid, ", ")))
+		}
+		_, _ = b.sendMessage(ctx, chatID, msg)
+		return
+
+	case "remove", "del", "rm":
+		toRemove, _ := parseCustomTLDs(args[1:])
+		if len(toRemove) == 0 {
+			_, _ = b.sendMessage(ctx, chatID, "Usage: <code>/custom remove .xyz</code>")
+			return
+		}
+		rmSet := make(map[string]struct{}, len(toRemove))
+		for _, t := range toRemove {
+			rmSet[t] = struct{}{}
+		}
+		var kept []string
+		for _, t := range b.getCustomTLDs(chatID) {
+			if _, drop := rmSet[t]; !drop {
+				kept = append(kept, t)
+			}
+		}
+		b.setCustomTLDs(chatID, kept)
+		if len(kept) == 0 {
+			_, _ = b.sendMessage(ctx, chatID, "🧹 All custom TLDs removed. Send new ones like <code>.com, .xyz</code>.")
+			return
+		}
+		_, _ = b.sendMessage(ctx, chatID, fmt.Sprintf(
+			"🟢 <b>Custom TLDs Updated (%d)</b>\n\n%s",
+			len(kept), formatCustomTLDsGrid(kept),
+		))
+		return
+	}
+
+	// Default: /custom .com, .xyz, .ai -> replace custom TLD list and enter Custom Mode.
+	parsed, invalid := parseCustomTLDs(args)
+	if len(parsed) == 0 {
+		_, _ = b.sendMessage(ctx, chatID,
+			"⚠️ No valid TLDs found.\nExample: <code>/custom .com, .xyz, .ai, .dev</code>")
+		return
+	}
+	b.setCustomTLDs(chatID, parsed)
+	msg := fmt.Sprintf(
+		"🟢 <b>Custom Mode Active (%d TLDs)</b>\n\n%s\n\n"+
+			"Send any word (like <code>hello</code>) or a <code>.txt</code> file.\n"+
+			"Manage: <code>/custom add .io</code> · <code>/custom remove .xyz</code> · /back",
+		len(parsed), formatCustomTLDsGrid(parsed),
+	)
+	if len(invalid) > 0 {
+		msg += fmt.Sprintf("\n\n<i>Ignored invalid: %s</i>", html.EscapeString(strings.Join(invalid, ", ")))
+	}
+	_, _ = b.sendMessage(ctx, chatID, msg)
+}
+
+// handleCustomItems handles plain text messages while Custom Mode is active.
+func (b *Bot) handleCustomItems(ctx context.Context, chatID int64, rawArgs []string) {
+	saved := b.getCustomTLDs(chatID)
+
+	// If no custom TLDs are saved yet, or user sends dot-prefixed extensions (e.g. ".com, .xyz"),
+	// treat the message as setting their custom TLD list!
+	allDotPrefixed := len(rawArgs) > 0
+	for _, raw := range rawArgs {
+		for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == ';' || r == '\n' || r == '\r' || r == '\t' || r == ' '
+		}) {
+			if part != "" && !strings.HasPrefix(part, ".") {
+				allDotPrefixed = false
+				break
+			}
+		}
+	}
+	if len(saved) == 0 || allDotPrefixed {
+		b.handleCustomCommand(ctx, chatID, rawArgs)
+		return
+	}
+
+	items := cleanTokens(rawArgs, maxUploadEntries)
+	if len(items) == 0 {
+		_, _ = b.sendMessage(ctx, chatID, "Send a word like <code>hello</code> to check across your custom TLDs.")
+		return
+	}
+
+	customSet := make(map[string]struct{}, len(saved))
+	for _, t := range saved {
+		customSet[t] = struct{}{}
+	}
+
+	var bareWords []string
+	var exactDomains []string
+	var rejected []string
+
+	for _, it := range items {
+		if strings.Contains(it, ".") {
+			idx := strings.LastIndexByte(it, '.')
+			tld := ""
+			if idx > 0 && idx < len(it)-1 {
+				tld = it[idx+1:]
+			}
+			if _, ok := customSet[tld]; !ok {
+				rejected = append(rejected, it)
+				continue
+			}
+			if rdap.IsValidDomain(it) {
+				exactDomains = append(exactDomains, it)
+			}
+		} else if rdap.IsValidLabel(it) {
+			bareWords = append(bareWords, it)
+		}
+	}
+
+	if len(rejected) > 0 && len(bareWords) == 0 && len(exactDomains) == 0 {
+		sample := rejected
+		if len(sample) > 5 {
+			sample = sample[:5]
+		}
+		_, _ = b.sendMessage(ctx, chatID, fmt.Sprintf(
+			"🚫 Not in your custom TLDs: <code>%s</code>\n\nAdd it via <code>/custom add .tld</code> or switch to /checkall.",
+			html.EscapeString(strings.Join(sample, ", ")),
+		))
+		return
+	}
+
+	// Single bare word -> fast clean report across user's custom TLDs.
+	if len(bareWords) == 1 && len(exactDomains) == 0 {
+		word := bareWords[0]
+		scope := fmt.Sprintf("%d custom TLDs", len(saved))
+		if len(saved) == 1 {
+			scope = "1 custom TLD"
+		}
+		statusID, _ := b.sendMessage(ctx, chatID, fmt.Sprintf("🔍 Checking <code>%s</code> across %s...", html.EscapeString(word), scope))
+		start := time.Now()
+		results, err := b.engine.CheckWordWithTLDs(ctx, word, saved)
+		elapsed := time.Since(start)
+		if err != nil {
+			_ = b.editOrSend(ctx, chatID, statusID, fmt.Sprintf("⚠️ Error: %s", html.EscapeString(err.Error())))
+			return
+		}
+		report, availCount, txtBytes := formatSingleWordReport(word, scope, results, elapsed)
+		_ = b.editOrSend(ctx, chatID, statusID, report)
+		if availCount > txtResponseThreshold {
+			fname := makeCleanFilename("custom_"+word, time.Now())
+			_ = b.sendDocument(ctx, chatID, fname, txtBytes, fmt.Sprintf("%s · %d available", word, availCount))
+		}
+		return
+	}
+
+	// Expand bare words across custom TLDs + allowed explicit domains.
+	domains := make([]string, 0, len(bareWords)*len(saved)+len(exactDomains))
+	seenDom := make(map[string]struct{}, len(bareWords)*len(saved)+len(exactDomains))
+	for _, w := range bareWords {
+		for _, tld := range saved {
+			d := w + "." + tld
+			if _, ok := seenDom[d]; !ok {
+				seenDom[d] = struct{}{}
+				domains = append(domains, d)
+			}
+		}
+	}
+	for _, d := range exactDomains {
+		if _, ok := seenDom[d]; !ok {
+			seenDom[d] = struct{}{}
+			domains = append(domains, d)
+		}
+	}
+	if len(domains) == 0 {
+		_, _ = b.sendMessage(ctx, chatID, "No valid domain names found.")
+		return
+	}
+
+	label := fmt.Sprintf("custom · %d words × %d TLDs", len(bareWords), len(saved))
+	if len(bareWords) == 0 {
+		label = fmt.Sprintf("custom · %d domains", len(exactDomains))
+	}
+	b.runBatchCheck(ctx, chatID, label, "custom", domains, false, len(rejected))
+}
+
 // handleDocument downloads a user-uploaded .txt file and checks its contents.
 func (b *Bot) handleDocument(rootCtx context.Context, chatID int64, doc *tgDocument, caption string) {
 	nameLower := strings.ToLower(doc.FileName)
@@ -541,6 +861,8 @@ func (b *Bot) handleDocument(rootCtx context.Context, chatID int64, doc *tgDocum
 		targetMode = modeCheck24
 	} else if strings.HasPrefix(capLower, "/checkall") {
 		targetMode = modeCheckAll
+	} else if strings.HasPrefix(capLower, "/custom") {
+		targetMode = modeCustom
 	} else if targetMode == modeNone {
 		dotted := 0
 		for _, it := range items {
@@ -560,9 +882,12 @@ func (b *Bot) handleDocument(rootCtx context.Context, chatID int64, doc *tgDocum
 		len(items), html.EscapeString(doc.FileName), html.EscapeString(targetMode.label()),
 	))
 
-	if targetMode == modeCheckAll {
+	switch targetMode {
+	case modeCheckAll:
 		b.handleCheckAllItems(rootCtx, chatID, items)
-	} else {
+	case modeCustom:
+		b.handleCustomItems(rootCtx, chatID, items)
+	default:
 		b.handleCheck24Items(rootCtx, chatID, items)
 	}
 }
@@ -925,7 +1250,7 @@ func (b *Bot) runTwoStageScan(rootCtx, scanCtx context.Context, chatID int64, la
 	}
 }
 
-func formatSingleWordReport(word string, results []rdap.Info, elapsed time.Duration) (string, int, []byte) {
+func formatSingleWordReport(word, scopeLabel string, results []rdap.Info, elapsed time.Duration) (string, int, []byte) {
 	var avail, taken, unknown []string
 	usedDNS := false
 	for _, r := range results {
@@ -943,7 +1268,7 @@ func formatSingleWordReport(word string, results []rdap.Info, elapsed time.Durat
 	}
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("🔍 <b>%s</b> · 24 TLDs · %.1fs\n\n", html.EscapeString(word), elapsed.Seconds()))
+	sb.WriteString(fmt.Sprintf("🔍 <b>%s</b> · %s · %.1fs\n\n", html.EscapeString(word), html.EscapeString(scopeLabel), elapsed.Seconds()))
 
 	sb.WriteString(fmt.Sprintf("<b>✅ Available (%d)</b>\n", len(avail)))
 	if len(avail) == 0 {
@@ -1197,6 +1522,7 @@ func (b *Bot) setMyCommands(ctx context.Context) error {
 	body, _ := json.Marshal(map[string]any{
 		"commands": []map[string]string{
 			{"command": "check24", "description": "Check words across 24 TLDs"},
+			{"command": "custom", "description": "Set your own custom TLDs"},
 			{"command": "checkall", "description": "Check any domain (e.g. hello.cool)"},
 			{"command": "back", "description": "Exit mode or stop scan"},
 			{"command": "scan", "description": "Length scan: /scan 1, 2, 4-5"},

@@ -149,6 +149,23 @@ func (e *Engine) CheckWord(ctx context.Context, label string) ([]rdap.Info, erro
 	return e.CheckDomainsParallel(ctx, domains, true), nil
 }
 
+// CheckWordWithTLDs checks a single name across an arbitrary custom TLD list in parallel
+// using IANA RDAP bootstrap with automatic DNS fallback.
+func (e *Engine) CheckWordWithTLDs(ctx context.Context, label string, tlds []string) ([]rdap.Info, error) {
+	label = strings.ToLower(strings.TrimSpace(label))
+	if !rdap.IsValidLabel(label) {
+		return nil, fmt.Errorf("invalid domain name %q", label)
+	}
+	if len(tlds) == 0 {
+		return nil, fmt.Errorf("at least one TLD is required")
+	}
+	domains := make([]string, len(tlds))
+	for i, tld := range tlds {
+		domains[i] = label + "." + strings.TrimPrefix(strings.ToLower(strings.TrimSpace(tld)), ".")
+	}
+	return e.CheckDomainsParallel(ctx, domains, false), nil
+}
+
 // CheckDomainsParallel checks a list of full domains concurrently via RDAP (strict24 or any-TLD).
 func (e *Engine) CheckDomainsParallel(ctx context.Context, domains []string, strict24 bool) []rdap.Info {
 	out := make([]rdap.Info, len(domains))

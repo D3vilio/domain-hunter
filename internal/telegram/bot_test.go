@@ -62,3 +62,14 @@ func TestTruncateTelegramText(t *testing.T) {
 		t.Fatalf("truncated text still too long: %d", len(out))
 	}
 }
+
+func TestParseCustomTLDs(t *testing.T) {
+	valid, invalid := parseCustomTLDs([]string{".com, .XYZ", "ai", ".com", "dev;", "a", "bad..tld"})
+	wantValid := []string{"com", "xyz", "ai", "dev"}
+	if !reflect.DeepEqual(valid, wantValid) {
+		t.Fatalf("valid = %v, want %v", valid, wantValid)
+	}
+	if len(invalid) != 2 {
+		t.Fatalf("expected 2 invalid entries, got %v", invalid)
+	}
+}
