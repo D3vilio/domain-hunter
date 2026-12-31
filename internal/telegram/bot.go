@@ -687,7 +687,7 @@ func (b *Bot) handleCustomCommand(ctx context.Context, chatID int64, args []stri
 	b.setCustomTLDs(chatID, parsed)
 	msg := fmt.Sprintf(
 		"🟢 <b>Custom Mode Active (%d TLDs)</b>\n\n%s\n\n"+
-			"Send any word (like <code>hello</code>) or a <code>.txt</code> file.\n"+
+			"Send any word, upload a <code>.txt</code>, or run <code>/scan 3 20000</code>.\n"+
 			"Manage: <code>/custom add .io</code> · <code>/custom remove .xyz</code> · /back",
 		len(parsed), formatCustomTLDsGrid(parsed),
 	)
@@ -991,16 +991,30 @@ func (b *Bot) runBatchCheck(rootCtx context.Context, chatID int64, label, fileTa
 	b.runTwoStageScan(rootCtx, scanCtx, chatID, label, fileTag, domains, !strict24, b.cfg.DefaultVerify, skippedCount)
 }
 
-// handleScanLength handles /scan <N> or /scan <min>-<max> [count] [.tld] across all 24 saved TLDs.
+// handleScanLength handles /scan <N> or /scan <min>-<max> [count] [custom] [.tld...]
+// across either the chat's custom TLDs (when in Custom Mode or 'custom' is passed) or the 24 saved TLDs.
 func (b *Bot) handleScanLength(rootCtx context.Context, chatID int64, args []string) {
+	inCustom := b.getMode(chatID) == modeCustom
+	inAny := b.getMode(chatID) == modeCheckAll
+
 	if len(args) == 0 {
-		_, _ = b.sendMessage(rootCtx, chatID,
-			"⚡ <b>Length Scan (24 TLDs)</b>\n\n"+
-				"<code>/scan 1</code> — All 1-char combos (864)\n"+
-				"<code>/scan 2</code> — All 2-char combos (31,104)\n"+
-				"<code>/scan 3</code> — 3-char sample (10,000)\n"+
-				"<code>/scan 4-5</code> — 4 &amp; 5 char sample (10,000)\n\n"+
-				"Optional: add count or TLD, e.g. <code>/scan 4-5 20000 .com</code>")
+		scopeHint := "24 TLDs"
+		if inCustom {
+			if saved := b.getCustomTLDs(chatID); len(saved) > 0 {
+				scopeHint = fmt.Sprintf("%d custom TLDs", len(saved))
+			} else {
+				scopeHint = "Custom TLDs"
+			}
+		}
+		_, _ = b.sendMessage(rootCtx, chatID, fmt.Sprintf(
+			"⚡ <b>Length Scan (%s)</b>\n\n"+
+				"<code>/scan 1</code> — All 1-char combos\n"+
+				"<code>/scan 2</code> — All 2-char combos\n"+
+				"<code>/scan 3 20000</code> — 3-char sample\n"+
+				"<code>/scan 4-5 20000</code> — 4 &amp; 5 char sample\n\n"+
+				"Tip: Works with your /custom TLDs automatically in Custom Mode, or pass <code>custom</code> (e.g. <code>/scan 3 20000 custom</code>).",
+			html.EscapeString(scopeHint),
+		))
 		return
 	}
 
@@ -1011,19 +1025,33 @@ func (b *Bot) handleScanLength(rootCtx context.Context, chatID int64, args []str
 		return
 	}
 
-	tlds := rdap.AllowedTLDs
+	useCustom := inCustom
 	count := 10000
-	customTLD := ""
+	var explicitTLDs []string
 
 	for _, a := range args[1:] {
-		la := strings.ToLower(a)
+		la := strings.ToLower(strings.Trim(a, ",;"))
+		if la == "" {
+			continue
+		}
+		if la == "custom" {
+			useCustom = true
+			continue
+		}
 		if strings.HasPrefix(la, ".") && len(la) > 1 {
 			ext := strings.TrimPrefix(la, ".")
-			if !rdap.IsAllowedTLD(ext) {
-				_, _ = b.sendMessage(rootCtx, chatID, fmt.Sprintf("🚫 <code>.%s</code> is not in your 24 saved TLDs. Tap /tlds.", html.EscapeString(ext)))
+			if !inCustom && !inAny && !useCustom && !rdap.IsAllowedTLD(ext) {
+				_, _ = b.sendMessage(rootCtx, chatID, fmt.Sprintf(
+					"🚫 <code>.%s</code> is not in your 24 saved TLDs.\nSwitch to /custom or /checkall to scan any TLD.",
+					html.EscapeString(ext),
+				))
 				return
 			}
-			customTLD = ext
+			if len(ext) < 2 || !rdap.IsValidLabel(ext) {
+				_, _ = b.sendMessage(rootCtx, chatID, fmt.Sprintf("⚠️ Invalid extension <code>.%s</code>.", html.EscapeString(ext)))
+				return
+			}
+			explicitTLDs = append(explicitTLDs, ext)
 		} else if n, err := strconv.Atoi(la); err == nil && n > 0 {
 			count = n
 		}
@@ -1031,8 +1059,46 @@ func (b *Bot) handleScanLength(rootCtx context.Context, chatID int64, args []str
 	if count > b.cfg.MaxScanCount {
 		count = b.cfg.MaxScanCount
 	}
-	if customTLD != "" {
-		tlds = []string{customTLD}
+
+	var tlds []string
+	allowAnyTLD := false
+	scope := "24 TLDs"
+	fileTag := "scan_" + args[0]
+
+	switch {
+	case len(explicitTLDs) > 0:
+		tlds = explicitTLDs
+		for _, ext := range explicitTLDs {
+			if !rdap.IsAllowedTLD(ext) {
+				allowAnyTLD = true
+				break
+			}
+		}
+		if len(explicitTLDs) == 1 {
+			scope = "." + explicitTLDs[0]
+			fileTag += "_" + explicitTLDs[0]
+		} else {
+			scope = fmt.Sprintf("%d TLDs", len(explicitTLDs))
+			fileTag += "_custom"
+		}
+	case useCustom:
+		saved := b.getCustomTLDs(chatID)
+		if len(saved) == 0 {
+			_, _ = b.sendMessage(rootCtx, chatID,
+				"⚠️ No custom TLDs saved yet.\nSet them first: <code>/custom .com, .xyz, .ai</code> (or /back to scan the 24 default TLDs).")
+			return
+		}
+		tlds = saved
+		allowAnyTLD = true
+		if len(saved) == 1 {
+			scope = "." + saved[0]
+			fileTag += "_" + saved[0]
+		} else {
+			scope = fmt.Sprintf("%d custom TLDs", len(saved))
+			fileTag += "_custom"
+		}
+	default:
+		tlds = rdap.AllowedTLDs
 	}
 
 	domains, exhaustive, err := generator.GenerateByLengths(lengths, tlds, count, maxExhaustiveScan, 0)
@@ -1041,12 +1107,6 @@ func (b *Bot) handleScanLength(rootCtx context.Context, chatID int64, args []str
 		return
 	}
 
-	scope := "24 TLDs"
-	fileTag := "scan_" + args[0]
-	if customTLD != "" {
-		scope = "." + customTLD
-		fileTag += "_" + customTLD
-	}
 	tag := "sampled"
 	if exhaustive {
 		tag = "all combos"
@@ -1065,7 +1125,7 @@ func (b *Bot) handleScanLength(rootCtx context.Context, chatID int64, args []str
 		b.clearActive(chatID)
 	}()
 
-	b.runTwoStageScan(rootCtx, scanCtx, chatID, label, fileTag, domains, false, verifyLimit, 0)
+	b.runTwoStageScan(rootCtx, scanCtx, chatID, label, fileTag, domains, allowAnyTLD, verifyLimit, 0)
 }
 
 func parseLengthSpec(spec string) ([]int, error) {
@@ -1107,10 +1167,14 @@ func (b *Bot) handleScanMode(rootCtx context.Context, chatID int64, mode generat
 	count := 10000
 	clean := true
 	tld := "com"
+	inCustom := b.getMode(chatID) == modeCustom
+	inAny := b.getMode(chatID) == modeCheckAll
+	tldExplicit := false
 
 	if mode == generator.ModePattern {
 		if idx := strings.LastIndexByte(pattern, '.'); idx > 0 && idx < len(pattern)-1 {
 			tld = generator.NormalizeTLD(pattern[idx+1:])
+			tldExplicit = true
 		}
 	}
 
@@ -1120,6 +1184,7 @@ func (b *Bot) handleScanMode(rootCtx context.Context, chatID int64, mode generat
 			clean = false
 		} else if strings.HasPrefix(la, ".") && len(la) > 1 {
 			tld = strings.TrimPrefix(la, ".")
+			tldExplicit = true
 		} else if n, err := strconv.Atoi(la); err == nil && n > 0 {
 			count = n
 		}
@@ -1128,8 +1193,20 @@ func (b *Bot) handleScanMode(rootCtx context.Context, chatID int64, mode generat
 		count = b.cfg.MaxScanCount
 	}
 
-	if !rdap.IsAllowedTLD(tld) {
-		_, _ = b.sendMessage(rootCtx, chatID, fmt.Sprintf("🚫 <code>.%s</code> is not in your 24 saved TLDs. Tap /tlds.", html.EscapeString(tld)))
+	// If in Custom Mode without an explicit TLD, default to the user's first saved custom TLD.
+	if inCustom && !tldExplicit {
+		if saved := b.getCustomTLDs(chatID); len(saved) > 0 {
+			tld = saved[0]
+		}
+	}
+
+	allowAnyTLD := inCustom || inAny
+	if !allowAnyTLD && !rdap.IsAllowedTLD(tld) {
+		_, _ = b.sendMessage(rootCtx, chatID, fmt.Sprintf("🚫 <code>.%s</code> is not in your 24 saved TLDs. Tap /tlds or use /custom.", html.EscapeString(tld)))
+		return
+	}
+	if len(tld) < 2 || !rdap.IsValidLabel(tld) {
+		_, _ = b.sendMessage(rootCtx, chatID, fmt.Sprintf("⚠️ Invalid extension <code>.%s</code>.", html.EscapeString(tld)))
 		return
 	}
 
@@ -1161,7 +1238,7 @@ func (b *Bot) handleScanMode(rootCtx context.Context, chatID int64, mode generat
 		b.clearActive(chatID)
 	}()
 
-	b.runTwoStageScan(rootCtx, scanCtx, chatID, label, fileTag, domains, false, b.cfg.DefaultVerify, 0)
+	b.runTwoStageScan(rootCtx, scanCtx, chatID, label, fileTag, domains, allowAnyTLD, b.cfg.DefaultVerify, 0)
 }
 
 func (b *Bot) runTwoStageScan(rootCtx, scanCtx context.Context, chatID int64, label, fileTag string, domains []string, allowAnyTLD bool, verifyLimit int, skippedCount int) {

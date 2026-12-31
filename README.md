@@ -88,7 +88,7 @@ Your secrets (`TELEGRAM_BOT_TOKEN` and `ALLOWED_CHAT_IDS`) are **never stored in
 | `/back` | Exit active mode and cancel any running scan |
 | `/scan 1` | Exhaustive 1-char (`0-9`, `a-z`) scan across all 24 TLDs (864 domains) |
 | `/scan 2` | Exhaustive 2-char (`0-9` + `a-z`) scan across all 24 TLDs (31,104 domains) |
-| `/scan 4-5 [count] [.tld]` | Scan 4 & 5 character domains across 24 TLDs (or a specific saved TLD) |
+| `/scan 4-5 [count] [.tld]` | Scan 4 & 5 character domains across 24 TLDs — or your `/custom` TLDs when in Custom Mode (or pass `custom`, e.g. `/scan 3 20000 custom`) |
 | `/scan5 [count] [.tld]` | Scan pronounceable 5-letter names (default: 10,000 `.com`) |
 | `/scan4 [count] [.tld] [all]` | Scan clean 4-char alphanumeric names (default: 10,000 `.com`) |
 | `/pattern <pat> [count]` | Custom pattern (`c` consonant, `v` vowel, `l`/`?` letter, `n`/`#` digit) |
